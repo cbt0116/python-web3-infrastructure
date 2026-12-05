@@ -19,6 +19,7 @@ This is a portfolio prototype focused on reusable Web3 setup helpers using `web3
 | `load_contract(w3, address, abi)` | Validates address and ABI, confirms contract code is deployed, returns a web3 contract |
 | `call_view(contract, function, *args, block_identifier="latest")` | Calls a `view`/`pure` function only, checking argument count and wrapping reverts |
 | `multicall_view(w3, calls, *, allow_failure=True, ...)` | Batches many read-only calls through [Multicall3](https://www.multicall3.com), in chunks of `batch_size` (default 100) per `eth_call`, all read at the same block |
+| `make_async_web3`, `async_chain_summary`, `async_load_contract`, `async_call_view`, `async_multicall_view` | `AsyncWeb3` versions of the network helpers above, with the same arguments, checks and errors |
 
 ### Errors
 
@@ -166,6 +167,30 @@ for r in results:
 
 Each result is a `CallResult(success, value, error)`; failed calls include the decoded revert reason. Pass `allow_failure=False` to raise `ContractCallError` if any call fails. Large batches are split into chunks of `batch_size` calls (default 100) so each `eth_call` stays under node gas and response-size limits. Multicall3 is deployed at `0xcA11bde05977b3631167028862bE2a173976CA11` on most EVM chains; pass `multicall_address=` for others.
 
+### Async usage
+
+```python
+import asyncio
+
+from web3_utils import async_call_view, async_load_contract, make_async_web3
+
+
+async def main():
+    w3 = await make_async_web3()
+    try:
+        token = await async_load_contract(w3, "0xTokenAddress...", ERC20_ABI)
+        symbol, balance = await asyncio.gather(
+            async_call_view(token, "symbol"),
+            async_call_view(token, "balanceOf", "0xHolderAddress..."),
+        )
+        print(symbol, balance)
+    finally:
+        await w3.provider.disconnect()  # web3 7; closes the aiohttp session
+
+
+asyncio.run(main())
+```
+
 ### Command-line example
 
 [`examples/chain_info.py`](examples/chain_info.py) wraps all three helpers in a small CLI:
@@ -197,6 +222,8 @@ address:      0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
 
 **Batched calls get the same safety checks.** `multicall_view` runs every call through the same lookup as `call_view` (exists, view/pure only, argument count, unambiguous overload) before sending anything, so one bad entry cannot slip a state-changing call into a batch. When a batch needs more than one chunk, a block tag such as `"latest"` is resolved to a concrete block number first, so all chunks read the same state even if a new block arrives mid-batch. Calls are encoded with eth-abi directly rather than web3's contract encoder, whose method name differs between web3 6 (`encodeABI`) and 7 (`encode_abi`).
 
+**Sync and async share one implementation.** URL and timeout checks, address and ABI validation, view-function resolution, call encoding, block pinning and result decoding are plain functions used by both `multicall_view` and `async_multicall_view` (and the other pairs); only the RPC calls themselves differ. The async tests therefore focus on the I/O paths. One async-specific bug they caught: a failed `make_async_web3` left its aiohttp session open, so retrying in a loop would leak sessions; it now closes the session before raising.
+
 **ABI types are validated, not just parsed.** eth-abi's type parser accepts syntactically valid but impossible types such as `uint7`; `validate_abi` also runs its semantic validation and recurses into tuple components.
 
 **Tests need no network.** A real HTTP JSON-RPC server runs in-process during tests (including a fake token contract that answers `eth_getCode` and `eth_call`, and reverts on demand), so the actual `HTTPProvider` code path is exercised rather than a mock, and CI is fast and deterministic. CI runs the suite on Python 3.11–3.13 against both web3.py 6 and 7, plus `ruff` linting/formatting and `mypy --strict`.
@@ -209,7 +236,7 @@ ruff check . && ruff format --check .
 mypy
 ```
 
-The suite needs no network access: `tests/conftest.py` starts a tiny in-process JSON-RPC server, plus one that drops connections to simulate an unreachable node. Tests cover ABI validation, contract loading, read-only calls and reverts, Multicall3 batching and chunking (emulated by the fake node, which logs requests so tests can assert chunk counts and block pinning), the example CLI, successful and failed connections, configuration errors, secret-free error messages, address validation (including EIP-55 checksum edge cases and non-string input), and `chain_summary` success and failure.
+The suite needs no network access: `tests/conftest.py` starts a tiny in-process JSON-RPC server, plus one that drops connections to simulate an unreachable node. Tests cover ABI validation, contract loading, read-only calls and reverts, async variants, Multicall3 batching and chunking (emulated by the fake node, which logs requests so tests can assert chunk counts and block pinning), the example CLI, successful and failed connections, configuration errors, secret-free error messages, address validation (including EIP-55 checksum edge cases and non-string input), and `chain_summary` success and failure.
 
 ## Current scope and limitations
 
@@ -221,7 +248,7 @@ The suite needs no network access: `tests/conftest.py` starts a tiny in-process 
 
 ## Potential improvements
 
-- Async (`AsyncWeb3`) variants of the helpers for concurrent workloads
+- Run async multicall chunks concurrently (currently sent one after another)
 
 ## Security
 

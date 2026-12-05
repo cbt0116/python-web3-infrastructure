@@ -1,4 +1,8 @@
-"""Small, well-tested helpers for connecting to EVM JSON-RPC endpoints."""
+"""Small, well-tested helpers for connecting to EVM JSON-RPC endpoints.
+
+Every network helper has an async twin for ``AsyncWeb3``. Both share the
+same validation, encoding and decoding code; only the RPC calls differ.
+"""
 
 from __future__ import annotations
 
@@ -9,12 +13,13 @@ from dataclasses import dataclass
 from typing import Any, TypedDict
 from urllib.parse import urlparse
 
+import aiohttp
 from eth_abi.abi import decode as abi_decode
 from eth_abi.abi import encode as abi_encode
 from eth_abi.grammar import parse as parse_abi_type
 from eth_typing import ChecksumAddress
-from web3 import Web3
-from web3.contract import Contract
+from web3 import AsyncHTTPProvider, AsyncWeb3, Web3
+from web3.contract import AsyncContract, Contract
 from web3.exceptions import ContractLogicError
 from web3.types import BlockIdentifier
 
@@ -59,6 +64,18 @@ def make_web3(rpc_url: str | None = None, *, timeout: float = DEFAULT_TIMEOUT) -
     endpoint does not answer. The URL is never included in error messages,
     because RPC URLs often embed API keys.
     """
+    url, host = _check_rpc_config(rpc_url, timeout)
+    w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": timeout}))
+    try:
+        # A real call (unlike is_connected()) surfaces the underlying cause.
+        _ = w3.eth.chain_id
+    except Exception as exc:
+        raise _connect_error(host, exc) from exc
+    return w3
+
+
+def _check_rpc_config(rpc_url: str | None, timeout: float) -> tuple[str, str | None]:
+    """Validate the RPC URL and timeout; return the URL and its hostname."""
     url = (rpc_url or os.getenv("RPC_URL") or "").strip()
     if not url:
         raise ConfigError("RPC URL is required (pass rpc_url or set RPC_URL)")
@@ -67,16 +84,14 @@ def make_web3(rpc_url: str | None = None, *, timeout: float = DEFAULT_TIMEOUT) -
         raise ConfigError("RPC URL must be an http(s) URL with a host")
     if timeout <= 0:
         raise ConfigError("timeout must be positive")
+    return url, parsed.hostname
 
-    w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": timeout}))
-    try:
-        # A real call (unlike is_connected()) surfaces the underlying cause.
-        _ = w3.eth.chain_id
-    except Exception as exc:
-        raise RPCConnectionError(
-            f"Unable to connect to EVM RPC at host {parsed.hostname!r}: {type(exc).__name__}"
-        ) from exc
-    return w3
+
+def _connect_error(host: str | None, exc: Exception) -> RPCConnectionError:
+    # Only the hostname: the full URL often embeds an API key.
+    return RPCConnectionError(
+        f"Unable to connect to EVM RPC at host {host!r}: {type(exc).__name__}"
+    )
 
 
 def normalize_address(address: str) -> ChecksumAddress:
@@ -171,8 +186,7 @@ def load_contract(w3: Web3, address: str, abi: str | Sequence[Any]) -> Contract:
     Raises InvalidAddressError, InvalidABIError, or ContractCallError if no
     contract code is deployed at the address.
     """
-    checksummed = normalize_address(address)
-    abi_list = validate_abi(abi)
+    checksummed, abi_list = normalize_address(address), validate_abi(abi)
     try:
         code = w3.eth.get_code(checksummed)
     except Exception as exc:
@@ -190,7 +204,7 @@ def _is_read_only(entry: dict[str, Any]) -> bool:
 
 
 def _resolve_view_function(
-    contract: Contract, function: str, args: Sequence[Any]
+    contract: Contract | AsyncContract, function: str, args: Sequence[Any]
 ) -> dict[str, Any]:
     """Return the read-only ABI entry for ``function`` matching ``len(args)``."""
     abi: list[dict[str, Any]] = [dict(e) for e in contract.abi]
@@ -221,17 +235,25 @@ def call_view(
     and raises ContractCallError on revert or bad arguments, and
     RPCConnectionError if the node cannot be reached.
     """
-    _resolve_view_function(contract, function, args)
-    try:
-        fn = contract.functions[function](*args)
-    except Exception as exc:  # web3 rejects argument types here
-        raise ContractCallError(f"Invalid arguments for {function}(): {exc}") from exc
+    fn = _build_view_call(contract, function, args)
     try:
         return fn.call(block_identifier=block_identifier)
-    except ContractLogicError as exc:
-        raise ContractCallError(f"{function}() reverted: {exc}") from exc
     except Exception as exc:
-        raise RPCConnectionError(f"{function}() call failed: {type(exc).__name__}") from exc
+        raise _call_error(function, exc) from exc
+
+
+def _build_view_call(contract: Contract | AsyncContract, function: str, args: Sequence[Any]) -> Any:
+    _resolve_view_function(contract, function, args)
+    try:
+        return contract.functions[function](*args)
+    except Exception as exc:  # web3 rejects argument types here
+        raise ContractCallError(f"Invalid arguments for {function}(): {exc}") from exc
+
+
+def _call_error(function: str, exc: Exception) -> Web3UtilsError:
+    if isinstance(exc, ContractLogicError):
+        return ContractCallError(f"{function}() reverted: {exc}")
+    return RPCConnectionError(f"{function}() call failed: {type(exc).__name__}")
 
 
 # --- Multicall3 -------------------------------------------------------------
@@ -320,12 +342,42 @@ def multicall_view(
     ``CallResult(success=False, error=...)``; with ``False`` any failure
     raises ContractCallError for the whole batch.
     """
+    if not calls:
+        _check_batch_size(batch_size)
+        return []
+    chunks, output_types = _prepare_multicall(calls, allow_failure, batch_size)
+    multicall = load_contract(w3, multicall_address, _AGGREGATE3_ABI)
+    if _needs_block_pin(chunks, block_identifier):
+        try:
+            block_identifier = w3.eth.get_block(block_identifier)["number"]
+        except Exception as exc:
+            raise RPCConnectionError(f"Failed to resolve block: {type(exc).__name__}") from exc
+
+    raw: list[tuple[bool, bytes]] = []
+    for n, chunk in enumerate(chunks, 1):
+        try:
+            raw += multicall.functions.aggregate3(chunk).call(block_identifier=block_identifier)
+        except Exception as exc:
+            raise _chunk_error(n, len(chunks), exc) from exc
+    return _decode_multicall(raw, output_types, calls)
+
+
+_Encoded = list[tuple[ChecksumAddress, bool, bytes]]
+
+
+def _check_batch_size(batch_size: int) -> None:
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ConfigError("batch_size must be a positive integer")
-    if not calls:
-        return []
 
-    encoded: list[tuple[ChecksumAddress, bool, bytes]] = []
+
+def _prepare_multicall(
+    calls: Sequence[tuple[Contract | AsyncContract, str, Sequence[Any]]],
+    allow_failure: bool,
+    batch_size: int,
+) -> tuple[list[_Encoded], list[list[str]]]:
+    """Validate and encode every call; return the chunks and each call's output types."""
+    _check_batch_size(batch_size)
+    encoded: _Encoded = []
     output_types: list[list[str]] = []
     for contract, function, args in calls:
         entry = _resolve_view_function(contract, function, args)
@@ -338,30 +390,30 @@ def multicall_view(
         encoded.append((contract.address, allow_failure, call_data))
         output_types.append([_canonical_type(p) for p in entry.get("outputs", [])])
 
-    multicall = load_contract(w3, multicall_address, _AGGREGATE3_ABI)
     chunks = [encoded[i : i + batch_size] for i in range(0, len(encoded), batch_size)]
-    if (
+    return chunks, output_types
+
+
+def _needs_block_pin(chunks: list[_Encoded], block_identifier: BlockIdentifier) -> bool:
+    """With several chunks, a tag like "latest" must be pinned so all read one block."""
+    return (
         len(chunks) > 1
         and isinstance(block_identifier, str)
         and not block_identifier.startswith("0x")
-    ):
-        # Pin "latest"/"safe"/... so every chunk reads the same block.
-        try:
-            block_identifier = w3.eth.get_block(block_identifier)["number"]
-        except Exception as exc:
-            raise RPCConnectionError(f"Failed to resolve block: {type(exc).__name__}") from exc
+    )
 
-    raw: list[tuple[bool, bytes]] = []
-    for n, chunk in enumerate(chunks, 1):
-        try:
-            raw += multicall.functions.aggregate3(chunk).call(block_identifier=block_identifier)
-        except ContractLogicError as exc:
-            raise ContractCallError(f"Multicall chunk {n}/{len(chunks)} reverted: {exc}") from exc
-        except Exception as exc:
-            raise RPCConnectionError(
-                f"Multicall chunk {n}/{len(chunks)} failed: {type(exc).__name__}"
-            ) from exc
 
+def _chunk_error(n: int, total: int, exc: Exception) -> Web3UtilsError:
+    if isinstance(exc, ContractLogicError):
+        return ContractCallError(f"Multicall chunk {n}/{total} reverted: {exc}")
+    return RPCConnectionError(f"Multicall chunk {n}/{total} failed: {type(exc).__name__}")
+
+
+def _decode_multicall(
+    raw: list[tuple[bool, bytes]],
+    output_types: list[list[str]],
+    calls: Sequence[tuple[Any, str, Sequence[Any]]],
+) -> list[CallResult]:
     results: list[CallResult] = []
     for (ok, data), types, (_, function, _) in zip(raw, output_types, calls, strict=True):
         if not ok:
@@ -379,6 +431,104 @@ def multicall_view(
     return results
 
 
+# --- Async variants (AsyncWeb3) --------------------------------------------
+
+
+async def make_async_web3(
+    rpc_url: str | None = None, *, timeout: float = DEFAULT_TIMEOUT
+) -> AsyncWeb3[Any]:
+    """Async ``make_web3``: create a connected ``AsyncWeb3`` HTTP client.
+
+    Call ``await w3.provider.disconnect()`` (web3 7) when done to close the
+    underlying aiohttp session.
+    """
+    url, host = _check_rpc_config(rpc_url, timeout)
+    w3 = AsyncWeb3(
+        AsyncHTTPProvider(url, request_kwargs={"timeout": aiohttp.ClientTimeout(total=timeout)})
+    )
+    try:
+        await w3.eth.chain_id
+    except Exception as exc:
+        # Don't leak the aiohttp session the failed attempt opened (web3 7).
+        disconnect = getattr(w3.provider, "disconnect", None)
+        if disconnect is not None:
+            await disconnect()
+        raise _connect_error(host, exc) from exc
+    return w3
+
+
+async def async_chain_summary(w3: AsyncWeb3[Any]) -> ChainSummary:
+    """Async ``chain_summary``."""
+    try:
+        return ChainSummary(
+            chain_id=await w3.eth.chain_id,
+            block_number=await w3.eth.block_number,
+            client=await w3.client_version,
+        )
+    except Exception as exc:
+        raise RPCConnectionError(f"Failed to fetch chain summary: {type(exc).__name__}") from exc
+
+
+async def async_load_contract(
+    w3: AsyncWeb3[Any], address: str, abi: str | Sequence[Any]
+) -> AsyncContract:
+    """Async ``load_contract``."""
+    checksummed, abi_list = normalize_address(address), validate_abi(abi)
+    try:
+        code = await w3.eth.get_code(checksummed)
+    except Exception as exc:
+        raise RPCConnectionError(f"Failed to fetch code: {type(exc).__name__}") from exc
+    if not code:
+        raise ContractCallError(f"No contract code at {checksummed}")
+    return w3.eth.contract(address=checksummed, abi=abi_list)
+
+
+async def async_call_view(
+    contract: AsyncContract,
+    function: str,
+    *args: Any,
+    block_identifier: BlockIdentifier = "latest",
+) -> Any:
+    """Async ``call_view``."""
+    fn = _build_view_call(contract, function, args)
+    try:
+        return await fn.call(block_identifier=block_identifier)
+    except Exception as exc:
+        raise _call_error(function, exc) from exc
+
+
+async def async_multicall_view(
+    w3: AsyncWeb3[Any],
+    calls: Sequence[tuple[AsyncContract, str, Sequence[Any]]],
+    *,
+    allow_failure: bool = True,
+    block_identifier: BlockIdentifier = "latest",
+    multicall_address: str = MULTICALL3_ADDRESS,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+) -> list[CallResult]:
+    """Async ``multicall_view``. Chunks are sent one after another."""
+    if not calls:
+        _check_batch_size(batch_size)
+        return []
+    chunks, output_types = _prepare_multicall(calls, allow_failure, batch_size)
+    multicall = await async_load_contract(w3, multicall_address, _AGGREGATE3_ABI)
+    if _needs_block_pin(chunks, block_identifier):
+        try:
+            block_identifier = (await w3.eth.get_block(block_identifier))["number"]
+        except Exception as exc:
+            raise RPCConnectionError(f"Failed to resolve block: {type(exc).__name__}") from exc
+
+    raw: list[tuple[bool, bytes]] = []
+    for n, chunk in enumerate(chunks, 1):
+        try:
+            raw += await multicall.functions.aggregate3(chunk).call(
+                block_identifier=block_identifier
+            )
+        except Exception as exc:
+            raise _chunk_error(n, len(chunks), exc) from exc
+    return _decode_multicall(raw, output_types, calls)
+
+
 __all__ = [
     "CallResult",
     "DEFAULT_BATCH_SIZE",
@@ -390,9 +540,14 @@ __all__ = [
     "MULTICALL3_ADDRESS",
     "RPCConnectionError",
     "Web3UtilsError",
+    "async_call_view",
+    "async_chain_summary",
+    "async_load_contract",
+    "async_multicall_view",
     "call_view",
     "chain_summary",
     "load_contract",
+    "make_async_web3",
     "make_web3",
     "multicall_view",
     "normalize_address",
