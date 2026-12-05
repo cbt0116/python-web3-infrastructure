@@ -20,8 +20,11 @@ class _Handler(BaseHTTPRequestHandler):
         if method in RESPONSES:
             body = {"jsonrpc": "2.0", "id": req["id"], "result": RESPONSES[method]}
         else:
-            body = {"jsonrpc": "2.0", "id": req["id"],
-                    "error": {"code": -32601, "message": "method not found"}}
+            body = {
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": {"code": -32601, "message": "method not found"},
+            }
         data = json.dumps(body).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

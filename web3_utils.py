@@ -53,7 +53,7 @@ def make_web3(rpc_url: str | None = None, *, timeout: float = DEFAULT_TIMEOUT) -
     w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": timeout}))
     try:
         # A real call (unlike is_connected()) surfaces the underlying cause.
-        w3.eth.chain_id
+        _ = w3.eth.chain_id
     except Exception as exc:
         raise RPCConnectionError(
             f"Unable to connect to EVM RPC at host {parsed.hostname!r}: {type(exc).__name__}"

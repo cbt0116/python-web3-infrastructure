@@ -140,12 +140,14 @@ address:      0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
 
 **Errors are specific but backward compatible.** Every error derives from `Web3UtilsError` and also from the built-in it replaces (`ValueError` or `ConnectionError`), so callers can catch narrowly or keep existing handlers.
 
-**Tests need no network.** A real HTTP JSON-RPC server runs in-process during tests, so the actual `HTTPProvider` code path is exercised rather than a mock, and CI is fast and deterministic. CI runs the suite on Python 3.11–3.13 against both web3.py 6 and 7.
+**Tests need no network.** A real HTTP JSON-RPC server runs in-process during tests, so the actual `HTTPProvider` code path is exercised rather than a mock, and CI is fast and deterministic. CI runs the suite on Python 3.11–3.13 against both web3.py 6 and 7, plus `ruff` linting/formatting and `mypy --strict`.
 
 ## Tests
 
 ```bash
 pytest
+ruff check . && ruff format --check .
+mypy
 ```
 
 The suite needs no network access: `tests/conftest.py` starts a tiny in-process JSON-RPC server, plus one that drops connections to simulate an unreachable node. Tests cover the example CLI, successful and failed connections, configuration errors, secret-free error messages, address validation (including EIP-55 checksum edge cases and non-string input), and `chain_summary` success and failure.
@@ -161,7 +163,6 @@ The suite needs no network access: `tests/conftest.py` starts a tiny in-process 
 ## Potential improvements
 
 - Add optional read-only contract-call helpers with ABI validation
-- Add linting and type checking (ruff, mypy) to CI
 
 ## Security
 

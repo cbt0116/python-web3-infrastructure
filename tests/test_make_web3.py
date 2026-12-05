@@ -28,7 +28,9 @@ def test_missing_url_raises_config_error(env, monkeypatch):
         make_web3()
 
 
-@pytest.mark.parametrize("url", ["wss://node.example", "ftp://x.example", "localhost:8545", "http://"])
+@pytest.mark.parametrize(
+    "url", ["wss://node.example", "ftp://x.example", "localhost:8545", "http://"]
+)
 def test_rejects_non_http_urls(url):
     with pytest.raises(ConfigError, match="http"):
         make_web3(url)
