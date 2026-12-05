@@ -10,11 +10,21 @@ The current implementation in `web3_utils.py` provides three functions:
 
 | Function | Purpose |
 |---|---|
-| `make_web3(rpc_url=None)` | Creates a Web3 HTTP provider using an explicit URL or the `RPC_URL` environment variable, then checks connectivity |
-| `normalize_address(address)` | Validates an EVM address and returns its checksum format |
+| `make_web3(rpc_url=None, *, timeout=15.0)` | Creates a Web3 HTTP client from an explicit URL or the `RPC_URL` environment variable, validates the URL scheme, and verifies the endpoint answers |
+| `normalize_address(address)` | Validates an EVM address (rejecting mixed-case input with a bad EIP-55 checksum) and returns its checksum format |
 | `chain_summary(w3)` | Returns the connected chain ID, current block number, and client version |
 
-The HTTP provider is configured with a 15-second request timeout.
+### Errors
+
+All errors subclass `Web3UtilsError`, and also the matching built-in type, so existing `except ValueError` code keeps working:
+
+| Exception | Also a | Raised when |
+|---|---|---|
+| `ConfigError` | `ValueError` | RPC URL missing, not http(s), or timeout not positive |
+| `RPCConnectionError` | `ConnectionError` | The endpoint is unreachable or an RPC call fails (original error chained as `__cause__`) |
+| `InvalidAddressError` | `ValueError` | Address is not a string, malformed, or has a bad checksum |
+
+Error messages never include the full RPC URL, since provider URLs often embed API keys.
 
 ## Tech stack
 
@@ -53,7 +63,7 @@ source .venv/bin/activate
 Install dependencies:
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-dev.txt
 ```
 
 ## Configuration
@@ -103,13 +113,11 @@ The zero address above is used only as a formatting example; it is not a valid u
 
 ## Tests
 
-Run the current pytest suite:
-
 ```bash
 pytest
 ```
 
-The existing test checks that `normalize_address` raises `ValueError` for an invalid address string. Additional tests should cover valid address normalization, missing RPC configuration, connection failures, and `chain_summary` using a mocked Web3 instance.
+The suite needs no network access: `tests/conftest.py` starts a tiny in-process JSON-RPC server, plus one that drops connections to simulate an unreachable node. Tests cover successful and failed connections, configuration errors, secret-free error messages, address validation (including EIP-55 checksum edge cases and non-string input), and `chain_summary` success and failure.
 
 ## Current scope and limitations
 
@@ -121,9 +129,6 @@ The existing test checks that `normalize_address` raises `ValueError` for an inv
 
 ## Potential improvements
 
-- Add unit tests for all helper functions with mocked providers
-- Add configurable request timeouts
-- Add typed return models and clearer error types
 - Add optional read-only contract-call helpers with ABI validation
 - Add CI for linting and tests across supported Python versions
 
