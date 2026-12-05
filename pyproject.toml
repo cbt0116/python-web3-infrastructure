@@ -1,0 +1,13 @@
+[project]
+name = "python-web3-infrastructure"
+version = "0.1.0"
+description = "Small, well-tested helpers for EVM JSON-RPC connections"
+requires-python = ">=3.11"
+dependencies = ["web3>=6.15,<8"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
