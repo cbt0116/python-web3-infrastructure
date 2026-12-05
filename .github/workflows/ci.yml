@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }} / web3 ${{ matrix.web3 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.11", web3: "6" }
+          - { python: "3.11", web3: "7" }
+          - { python: "3.12", web3: "7" }
+          - { python: "3.13", web3: "7" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt "web3==${{ matrix.web3 }}.*,>=6.15"
+      - name: Run tests
+        run: pytest -v

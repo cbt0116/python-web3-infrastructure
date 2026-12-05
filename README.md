@@ -1,5 +1,7 @@
 # Python Web3 Infrastructure
 
+[![CI](https://github.com/cbt0116/python-web3-infrastructure/actions/workflows/ci.yml/badge.svg)](https://github.com/cbt0116/python-web3-infrastructure/actions/workflows/ci.yml)
+
 A lightweight Python utility module for connecting to EVM-compatible JSON-RPC endpoints, validating and normalizing wallet addresses, and retrieving basic network information.
 
 This is a portfolio prototype focused on reusable Web3 setup helpers using `web3.py`.
