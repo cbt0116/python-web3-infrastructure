@@ -5,7 +5,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
-from eth_abi import encode
+from eth_abi.abi import decode, encode
 from web3 import Web3
 
 # A fake read-only token contract served by the in-process node.
@@ -25,6 +25,13 @@ TOKEN_ABI = [
         "inputs": [{"name": "owner", "type": "address"}],
         "outputs": [{"name": "", "type": "uint256"}],
     },
+    {
+        "type": "function",
+        "name": "info",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "decimals", "type": "uint8"}, {"name": "symbol", "type": "string"}],
+    },
     {"type": "function", "name": "boom", "stateMutability": "pure", "inputs": [], "outputs": []},
     {
         "type": "function",
@@ -43,8 +50,32 @@ def _selector(signature):
 CALL_RESULTS = {
     _selector("name()"): "0x" + encode(["string"], ["Token"]).hex(),
     _selector("balanceOf(address)"): "0x" + encode(["uint256"], [42]).hex(),
+    _selector("info()"): "0x" + encode(["uint8", "string"], [18, "TKN"]).hex(),
 }
 REVERT_DATA = "0x08c379a0" + encode(["string"], ["nope"]).hex()
+MULTICALL_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
+AGGREGATE3 = _selector("aggregate3((address,bool,bytes)[])")
+DEPLOYED = {CONTRACT_ADDRESS.lower(), MULTICALL_ADDRESS.lower()}
+
+
+def _single_call(to, data):
+    """Return (success, return_hex) for a call to the fake token."""
+    if to.lower() == CONTRACT_ADDRESS.lower() and data[2:10] in CALL_RESULTS:
+        return True, CALL_RESULTS[data[2:10]]
+    return False, REVERT_DATA
+
+
+def _aggregate3(data):
+    """Emulate Multicall3.aggregate3; returns result hex, or None to revert the batch."""
+    (calls,) = decode(["(address,bool,bytes)[]"], bytes.fromhex(data[10:]))
+    out = []
+    for target, allow_failure, call_data in calls:
+        ok, ret = _single_call(target, "0x" + call_data.hex())
+        if not ok and not allow_failure:
+            return None
+        out.append((ok, bytes.fromhex(ret[2:])))
+    return "0x" + encode(["(bool,bytes)[]"], [out]).hex()
+
 
 RESPONSES = {
     "eth_chainId": "0x1",
@@ -59,10 +90,15 @@ class _Handler(BaseHTTPRequestHandler):
         method = req["method"]
         result = None
         if method == "eth_getCode":
-            result = "0x6080" if req["params"][0].lower() == CONTRACT_ADDRESS.lower() else "0x"
+            result = "0x6080" if req["params"][0].lower() in DEPLOYED else "0x"
         elif method == "eth_call":
-            data = req["params"][0].get("data") or req["params"][0].get("input")
-            result = CALL_RESULTS.get(data[2:10])
+            tx = req["params"][0]
+            data = tx.get("data") or tx.get("input")
+            if tx["to"].lower() == MULTICALL_ADDRESS.lower() and data[2:10] == AGGREGATE3:
+                result = _aggregate3(data)
+            else:
+                ok, ret = _single_call(tx["to"], data)
+                result = ret if ok else None
             if result is None:
                 body = {
                     "jsonrpc": "2.0",

@@ -18,6 +18,7 @@ This is a portfolio prototype focused on reusable Web3 setup helpers using `web3
 | `validate_abi(abi)` | Checks a contract ABI (list or JSON string): entry kinds, names, and every input/output type, including tuple components |
 | `load_contract(w3, address, abi)` | Validates address and ABI, confirms contract code is deployed, returns a web3 contract |
 | `call_view(contract, function, *args, block_identifier="latest")` | Calls a `view`/`pure` function only, checking argument count and wrapping reverts |
+| `multicall_view(w3, calls, *, allow_failure=True, ...)` | Batches many read-only calls into one `eth_call` through [Multicall3](https://www.multicall3.com), all read at the same block |
 
 ### Errors
 
@@ -146,6 +147,25 @@ print(call_view(token, "symbol"))
 print(call_view(token, "balanceOf", "0xHolderAddress..."))
 ```
 
+Batch reads into one request with Multicall3:
+
+```python
+from web3_utils import multicall_view
+
+results = multicall_view(
+    w3,
+    [
+        (token, "symbol", ()),
+        (token, "balanceOf", ("0xHolderA...",)),
+        (token, "balanceOf", ("0xHolderB...",)),
+    ],
+)
+for r in results:
+    print(r.value if r.success else f"failed: {r.error}")
+```
+
+Each result is a `CallResult(success, value, error)`; failed calls include the decoded revert reason. Pass `allow_failure=False` to raise `ContractCallError` if any call fails. Multicall3 is deployed at `0xcA11bde05977b3631167028862bE2a173976CA11` on most EVM chains; pass `multicall_address=` for others.
+
 ### Command-line example
 
 [`examples/chain_info.py`](examples/chain_info.py) wraps all three helpers in a small CLI:
@@ -175,6 +195,8 @@ address:      0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
 
 **Contract calls are read-only by construction.** `call_view` refuses any function whose ABI entry is not `view` or `pure` (or the legacy `constant: true`), so a misused helper can never build a state-changing call. `load_contract` checks `eth_getCode` first, since calling an address with no code silently returns empty data instead of failing.
 
+**Batched calls get the same safety checks.** `multicall_view` runs every call through the same lookup as `call_view` (exists, view/pure only, argument count, unambiguous overload) before sending anything, so one bad entry cannot slip a state-changing call into a batch. Calls are encoded with eth-abi directly rather than web3's contract encoder, whose method name differs between web3 6 (`encodeABI`) and 7 (`encode_abi`).
+
 **ABI types are validated, not just parsed.** eth-abi's type parser accepts syntactically valid but impossible types such as `uint7`; `validate_abi` also runs its semantic validation and recurses into tuple components.
 
 **Tests need no network.** A real HTTP JSON-RPC server runs in-process during tests (including a fake token contract that answers `eth_getCode` and `eth_call`, and reverts on demand), so the actual `HTTPProvider` code path is exercised rather than a mock, and CI is fast and deterministic. CI runs the suite on Python 3.11–3.13 against both web3.py 6 and 7, plus `ruff` linting/formatting and `mypy --strict`.
@@ -187,7 +209,7 @@ ruff check . && ruff format --check .
 mypy
 ```
 
-The suite needs no network access: `tests/conftest.py` starts a tiny in-process JSON-RPC server, plus one that drops connections to simulate an unreachable node. Tests cover ABI validation, contract loading, read-only calls and reverts, the example CLI, successful and failed connections, configuration errors, secret-free error messages, address validation (including EIP-55 checksum edge cases and non-string input), and `chain_summary` success and failure.
+The suite needs no network access: `tests/conftest.py` starts a tiny in-process JSON-RPC server, plus one that drops connections to simulate an unreachable node. Tests cover ABI validation, contract loading, read-only calls and reverts, Multicall3 batching (emulated by the fake node), the example CLI, successful and failed connections, configuration errors, secret-free error messages, address validation (including EIP-55 checksum edge cases and non-string input), and `chain_summary` success and failure.
 
 ## Current scope and limitations
 
@@ -199,7 +221,7 @@ The suite needs no network access: `tests/conftest.py` starts a tiny in-process 
 
 ## Potential improvements
 
-- Batch multiple read-only calls (Multicall3)
+- Split very large multicall batches into chunks to stay under node gas/response limits
 
 ## Security
 

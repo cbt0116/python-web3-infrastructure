@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, TypedDict
 from urllib.parse import urlparse
 
+from eth_abi.abi import decode as abi_decode
+from eth_abi.abi import encode as abi_encode
 from eth_abi.grammar import parse as parse_abi_type
 from eth_typing import ChecksumAddress
 from web3 import Web3
@@ -186,6 +189,29 @@ def _is_read_only(entry: dict[str, Any]) -> bool:
     return bool(entry.get("constant"))  # pre-0.4.16 ABIs
 
 
+def _resolve_view_function(
+    contract: Contract, function: str, args: Sequence[Any]
+) -> dict[str, Any]:
+    """Return the read-only ABI entry for ``function`` matching ``len(args)``."""
+    abi: list[dict[str, Any]] = [dict(e) for e in contract.abi]
+    entries = [
+        e for e in abi if e.get("type", "function") == "function" and e.get("name") == function
+    ]
+    if not entries:
+        raise ContractCallError(f"Function {function!r} is not in the ABI")
+    if not all(_is_read_only(e) for e in entries):
+        raise ContractCallError(f"Function {function!r} is not view/pure; refusing to call it")
+    matching = [e for e in entries if len(e.get("inputs", [])) == len(args)]
+    if not matching:
+        expected = sorted({len(e.get("inputs", [])) for e in entries})
+        raise ContractCallError(
+            f"{function}() takes {' or '.join(map(str, expected))} argument(s), got {len(args)}"
+        )
+    if len(matching) > 1:
+        raise ContractCallError(f"{function}() is overloaded with {len(args)} argument(s)")
+    return matching[0]
+
+
 def call_view(
     contract: Contract, function: str, *args: Any, block_identifier: BlockIdentifier = "latest"
 ) -> Any:
@@ -195,19 +221,7 @@ def call_view(
     and raises ContractCallError on revert or bad arguments, and
     RPCConnectionError if the node cannot be reached.
     """
-    abi: list[dict[str, Any]] = [dict(e) for e in contract.abi]
-    entries = [
-        e for e in abi if e.get("type", "function") == "function" and e.get("name") == function
-    ]
-    if not entries:
-        raise ContractCallError(f"Function {function!r} is not in the ABI")
-    if not all(_is_read_only(e) for e in entries):
-        raise ContractCallError(f"Function {function!r} is not view/pure; refusing to call it")
-    if not any(len(e.get("inputs", [])) == len(args) for e in entries):
-        expected = sorted({len(e.get("inputs", [])) for e in entries})
-        raise ContractCallError(
-            f"{function}() takes {' or '.join(map(str, expected))} argument(s), got {len(args)}"
-        )
+    _resolve_view_function(contract, function, args)
     try:
         fn = contract.functions[function](*args)
     except Exception as exc:  # web3 rejects argument types here
@@ -220,18 +234,143 @@ def call_view(
         raise RPCConnectionError(f"{function}() call failed: {type(exc).__name__}") from exc
 
 
+# --- Multicall3 -------------------------------------------------------------
+
+# Deployed at the same address on most EVM chains; see https://www.multicall3.com
+MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
+_AGGREGATE3_ABI = [
+    {
+        "type": "function",
+        "name": "aggregate3",
+        # Multicall3 marks this payable; it is only ever used here via eth_call.
+        "stateMutability": "payable",
+        "inputs": [
+            {
+                "name": "calls",
+                "type": "tuple[]",
+                "components": [
+                    {"name": "target", "type": "address"},
+                    {"name": "allowFailure", "type": "bool"},
+                    {"name": "callData", "type": "bytes"},
+                ],
+            }
+        ],
+        "outputs": [
+            {
+                "name": "returnData",
+                "type": "tuple[]",
+                "components": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "returnData", "type": "bytes"},
+                ],
+            }
+        ],
+    }
+]
+_ERROR_STRING_SELECTOR = bytes.fromhex("08c379a0")  # Error(string)
+
+
+@dataclass(frozen=True)
+class CallResult:
+    """Outcome of one call in a multicall batch."""
+
+    success: bool
+    value: Any = None
+    error: str | None = None
+
+
+def _canonical_type(param: dict[str, Any]) -> str:
+    abi_type: str = param["type"]
+    if abi_type.startswith("tuple"):
+        inner = ",".join(_canonical_type(c) for c in param["components"])
+        return f"({inner}){abi_type[len('tuple') :]}"
+    return abi_type
+
+
+def _revert_reason(data: bytes) -> str:
+    if data.startswith(_ERROR_STRING_SELECTOR):
+        try:
+            (reason,) = abi_decode(["string"], data[4:])
+            return f"reverted: {reason}"
+        except Exception:
+            pass
+    return "reverted" if not data else f"reverted with data 0x{data.hex()}"
+
+
+def multicall_view(
+    w3: Web3,
+    calls: Sequence[tuple[Contract, str, Sequence[Any]]],
+    *,
+    allow_failure: bool = True,
+    block_identifier: BlockIdentifier = "latest",
+    multicall_address: str = MULTICALL3_ADDRESS,
+) -> list[CallResult]:
+    """Run many ``view``/``pure`` calls in one ``eth_call`` via Multicall3.
+
+    ``calls`` holds ``(contract, function_name, args)`` tuples. Every call is
+    checked like ``call_view`` before anything is sent. Results come back in
+    order; all are read at the same block.
+
+    With ``allow_failure=True`` a failing call yields
+    ``CallResult(success=False, error=...)``; with ``False`` any failure
+    raises ContractCallError for the whole batch.
+    """
+    if not calls:
+        return []
+
+    encoded: list[tuple[ChecksumAddress, bool, bytes]] = []
+    output_types: list[list[str]] = []
+    for contract, function, args in calls:
+        entry = _resolve_view_function(contract, function, args)
+        inputs = [_canonical_type(p) for p in entry.get("inputs", [])]
+        selector = Web3.keccak(text=f"{function}({','.join(inputs)})")[:4]
+        try:
+            call_data = selector + abi_encode(inputs, list(args))
+        except Exception as exc:
+            raise ContractCallError(f"Invalid arguments for {function}(): {exc}") from exc
+        encoded.append((contract.address, allow_failure, call_data))
+        output_types.append([_canonical_type(p) for p in entry.get("outputs", [])])
+
+    multicall = load_contract(w3, multicall_address, _AGGREGATE3_ABI)
+    try:
+        raw = multicall.functions.aggregate3(encoded).call(block_identifier=block_identifier)
+    except ContractLogicError as exc:
+        raise ContractCallError(f"Multicall batch reverted: {exc}") from exc
+    except Exception as exc:
+        raise RPCConnectionError(f"Multicall failed: {type(exc).__name__}") from exc
+
+    results: list[CallResult] = []
+    for (ok, data), types, (_, function, _) in zip(raw, output_types, calls, strict=True):
+        if not ok:
+            results.append(CallResult(False, error=f"{function}() {_revert_reason(data)}"))
+            continue
+        try:
+            decoded = abi_decode(types, data)
+        except Exception as exc:
+            results.append(
+                CallResult(False, error=f"{function}() returned undecodable data: {exc}")
+            )
+            continue
+        value = None if not decoded else decoded[0] if len(decoded) == 1 else decoded
+        results.append(CallResult(True, value=value))
+    return results
+
+
 __all__ = [
+    "CallResult",
     "ChainSummary",
     "ConfigError",
     "ContractCallError",
     "InvalidABIError",
     "InvalidAddressError",
+    "MULTICALL3_ADDRESS",
     "RPCConnectionError",
     "Web3UtilsError",
     "call_view",
     "chain_summary",
     "load_contract",
     "make_web3",
+    "multicall_view",
     "normalize_address",
     "validate_abi",
 ]
