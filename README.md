@@ -124,11 +124,20 @@ Read from a contract:
 from web3_utils import call_view, load_contract, make_web3
 
 ERC20_ABI = [
-    {"type": "function", "name": "symbol", "stateMutability": "view",
-     "inputs": [], "outputs": [{"name": "", "type": "string"}]},
-    {"type": "function", "name": "balanceOf", "stateMutability": "view",
-     "inputs": [{"name": "owner", "type": "address"}],
-     "outputs": [{"name": "", "type": "uint256"}]},
+    {
+        "type": "function",
+        "name": "symbol",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "string"}],
+    },
+    {
+        "type": "function",
+        "name": "balanceOf",
+        "stateMutability": "view",
+        "inputs": [{"name": "owner", "type": "address"}],
+        "outputs": [{"name": "", "type": "uint256"}],
+    },
 ]
 
 w3 = make_web3()
