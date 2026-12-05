@@ -268,6 +268,7 @@ _AGGREGATE3_ABI = [
     }
 ]
 _ERROR_STRING_SELECTOR = bytes.fromhex("08c379a0")  # Error(string)
+DEFAULT_BATCH_SIZE = 100
 
 
 @dataclass(frozen=True)
@@ -304,17 +305,23 @@ def multicall_view(
     allow_failure: bool = True,
     block_identifier: BlockIdentifier = "latest",
     multicall_address: str = MULTICALL3_ADDRESS,
+    batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> list[CallResult]:
-    """Run many ``view``/``pure`` calls in one ``eth_call`` via Multicall3.
+    """Run many ``view``/``pure`` calls through Multicall3 ``aggregate3``.
 
     ``calls`` holds ``(contract, function_name, args)`` tuples. Every call is
-    checked like ``call_view`` before anything is sent. Results come back in
-    order; all are read at the same block.
+    checked like ``call_view`` before anything is sent. Calls are sent in
+    chunks of at most ``batch_size`` per ``eth_call`` to stay under node gas
+    and response-size limits. Results come back in order, and all are read at
+    the same block: if more than one chunk is needed, a block tag such as
+    ``"latest"`` is first resolved to a fixed block number.
 
     With ``allow_failure=True`` a failing call yields
     ``CallResult(success=False, error=...)``; with ``False`` any failure
     raises ContractCallError for the whole batch.
     """
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ConfigError("batch_size must be a positive integer")
     if not calls:
         return []
 
@@ -332,12 +339,28 @@ def multicall_view(
         output_types.append([_canonical_type(p) for p in entry.get("outputs", [])])
 
     multicall = load_contract(w3, multicall_address, _AGGREGATE3_ABI)
-    try:
-        raw = multicall.functions.aggregate3(encoded).call(block_identifier=block_identifier)
-    except ContractLogicError as exc:
-        raise ContractCallError(f"Multicall batch reverted: {exc}") from exc
-    except Exception as exc:
-        raise RPCConnectionError(f"Multicall failed: {type(exc).__name__}") from exc
+    chunks = [encoded[i : i + batch_size] for i in range(0, len(encoded), batch_size)]
+    if (
+        len(chunks) > 1
+        and isinstance(block_identifier, str)
+        and not block_identifier.startswith("0x")
+    ):
+        # Pin "latest"/"safe"/... so every chunk reads the same block.
+        try:
+            block_identifier = w3.eth.get_block(block_identifier)["number"]
+        except Exception as exc:
+            raise RPCConnectionError(f"Failed to resolve block: {type(exc).__name__}") from exc
+
+    raw: list[tuple[bool, bytes]] = []
+    for n, chunk in enumerate(chunks, 1):
+        try:
+            raw += multicall.functions.aggregate3(chunk).call(block_identifier=block_identifier)
+        except ContractLogicError as exc:
+            raise ContractCallError(f"Multicall chunk {n}/{len(chunks)} reverted: {exc}") from exc
+        except Exception as exc:
+            raise RPCConnectionError(
+                f"Multicall chunk {n}/{len(chunks)} failed: {type(exc).__name__}"
+            ) from exc
 
     results: list[CallResult] = []
     for (ok, data), types, (_, function, _) in zip(raw, output_types, calls, strict=True):
@@ -358,6 +381,7 @@ def multicall_view(
 
 __all__ = [
     "CallResult",
+    "DEFAULT_BATCH_SIZE",
     "ChainSummary",
     "ConfigError",
     "ContractCallError",

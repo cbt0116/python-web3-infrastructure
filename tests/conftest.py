@@ -81,13 +81,22 @@ RESPONSES = {
     "eth_chainId": "0x1",
     "eth_blockNumber": "0x10",
     "web3_clientVersion": "FakeNode/v1.0",
+    "eth_getBlockByNumber": {
+        "number": "0x10",
+        "hash": "0x" + "ab" * 32,
+        "parentHash": "0x" + "cd" * 32,
+        "timestamp": "0x0",
+        "transactions": [],
+    },
 }
+REQUEST_LOG = []  # (method, params) of every request, reset per test
 
 
 class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = req["method"]
+        REQUEST_LOG.append((method, req["params"]))
         result = None
         if method == "eth_getCode":
             result = "0x6080" if req["params"][0].lower() in DEPLOYED else "0x"
@@ -134,6 +143,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def rpc_url():
+    REQUEST_LOG.clear()
     server = HTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
