@@ -113,13 +113,42 @@ print(wallet)
 
 The zero address above is used only as a formatting example; it is not a valid user wallet for transactions.
 
+### Command-line example
+
+[`examples/chain_info.py`](examples/chain_info.py) wraps all three helpers in a small CLI:
+
+```bash
+python examples/chain_info.py --rpc-url https://your-rpc-endpoint 0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed
+```
+
+Sample output (values vary by network):
+
+```text
+chain id:     1
+latest block: 21000000
+client:       Geth/v1.14.0/...
+address:      0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
+```
+
+## Design decisions
+
+**Checksums are enforced, not just parsed.** web3.py 7's `Web3.is_address` accepts mixed-case addresses whose EIP-55 checksum is wrong. A mixed-case address with a bad checksum almost always means a typo, and silently "fixing" it would send funds somewhere unintended. `normalize_address` rejects these explicitly; all-lowercase and all-uppercase input (which carry no checksum) are still accepted. This was found by a test, not by reading docs.
+
+**Connection checks surface the real cause.** `Web3.is_connected()` swallows every exception and returns `False`, so DNS failures, timeouts and bad API keys all look the same. `make_web3` instead performs a real `eth_chainId` call and chains the original exception as `__cause__`.
+
+**Error messages never contain the RPC URL.** Provider URLs commonly embed API keys (`.../v3/<key>`). Errors include only the hostname, and a test asserts the secret path never appears.
+
+**Errors are specific but backward compatible.** Every error derives from `Web3UtilsError` and also from the built-in it replaces (`ValueError` or `ConnectionError`), so callers can catch narrowly or keep existing handlers.
+
+**Tests need no network.** A real HTTP JSON-RPC server runs in-process during tests, so the actual `HTTPProvider` code path is exercised rather than a mock, and CI is fast and deterministic. CI runs the suite on Python 3.11–3.13 against both web3.py 6 and 7.
+
 ## Tests
 
 ```bash
 pytest
 ```
 
-The suite needs no network access: `tests/conftest.py` starts a tiny in-process JSON-RPC server, plus one that drops connections to simulate an unreachable node. Tests cover successful and failed connections, configuration errors, secret-free error messages, address validation (including EIP-55 checksum edge cases and non-string input), and `chain_summary` success and failure.
+The suite needs no network access: `tests/conftest.py` starts a tiny in-process JSON-RPC server, plus one that drops connections to simulate an unreachable node. Tests cover the example CLI, successful and failed connections, configuration errors, secret-free error messages, address validation (including EIP-55 checksum edge cases and non-string input), and `chain_summary` success and failure.
 
 ## Current scope and limitations
 
@@ -132,7 +161,7 @@ The suite needs no network access: `tests/conftest.py` starts a tiny in-process 
 ## Potential improvements
 
 - Add optional read-only contract-call helpers with ABI validation
-- Add CI for linting and tests across supported Python versions
+- Add linting and type checking (ruff, mypy) to CI
 
 ## Security
 
@@ -140,4 +169,4 @@ Never commit private keys, seed phrases, API credentials, or RPC URLs containing
 
 ## License
 
-No repository-level LICENSE file is currently documented. Add one to clarify reuse and distribution terms.
+[MIT](LICENSE)
