@@ -19,7 +19,7 @@ This is a portfolio prototype focused on reusable Web3 setup helpers using `web3
 | `load_contract(w3, address, abi)` | Validates address and ABI, confirms contract code is deployed, returns a web3 contract |
 | `call_view(contract, function, *args, block_identifier="latest")` | Calls a `view`/`pure` function only, checking argument count and wrapping reverts |
 | `multicall_view(w3, calls, *, allow_failure=True, ...)` | Batches many read-only calls through [Multicall3](https://www.multicall3.com), in chunks of `batch_size` (default 100) per `eth_call`, all read at the same block |
-| `make_async_web3`, `async_chain_summary`, `async_load_contract`, `async_call_view`, `async_multicall_view` | `AsyncWeb3` versions of the network helpers above, with the same arguments, checks and errors |
+| `make_async_web3`, `async_chain_summary`, `async_load_contract`, `async_call_view`, `async_multicall_view` | `AsyncWeb3` versions of the network helpers above, with the same arguments, checks and errors; `async_multicall_view` also runs chunks concurrently (`max_concurrency`, default 4) |
 
 ### Errors
 
@@ -224,6 +224,8 @@ address:      0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
 
 **Sync and async share one implementation.** URL and timeout checks, address and ABI validation, view-function resolution, call encoding, block pinning and result decoding are plain functions used by both `multicall_view` and `async_multicall_view` (and the other pairs); only the RPC calls themselves differ. The async tests therefore focus on the I/O paths. One async-specific bug they caught: a failed `make_async_web3` left its aiohttp session open, so retrying in a loop would leak sessions; it now closes the session before raising.
 
+**Concurrent chunks stay deterministic.** `async_multicall_view` runs chunks concurrently, at most `max_concurrency` at a time so large batches don't trip provider rate limits. All chunks read the same pinned block, results keep call order, and in strict mode chunks that haven't started are skipped after a failure, with the lowest-numbered failed chunk reported regardless of which request finished first. The fake test node counts in-flight requests, so tests assert the actual concurrency rather than timing.
+
 **ABI types are validated, not just parsed.** eth-abi's type parser accepts syntactically valid but impossible types such as `uint7`; `validate_abi` also runs its semantic validation and recurses into tuple components.
 
 **Tests need no network.** A real HTTP JSON-RPC server runs in-process during tests (including a fake token contract that answers `eth_getCode` and `eth_call`, and reverts on demand), so the actual `HTTPProvider` code path is exercised rather than a mock, and CI is fast and deterministic. CI runs the suite on Python 3.11–3.13 against both web3.py 6 and 7, plus `ruff` linting/formatting and `mypy --strict`.
@@ -248,7 +250,7 @@ The suite needs no network access: `tests/conftest.py` starts a tiny in-process 
 
 ## Potential improvements
 
-- Run async multicall chunks concurrently (currently sent one after another)
+- Optional retry with backoff for individual failed multicall chunks
 
 ## Security
 

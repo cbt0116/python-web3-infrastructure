@@ -6,6 +6,7 @@ same validation, encoding and decoding code; only the RPC calls differ.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import Sequence
@@ -291,6 +292,7 @@ _AGGREGATE3_ABI = [
 ]
 _ERROR_STRING_SELECTOR = bytes.fromhex("08c379a0")  # Error(string)
 DEFAULT_BATCH_SIZE = 100
+DEFAULT_MAX_CONCURRENCY = 4
 
 
 @dataclass(frozen=True)
@@ -505,8 +507,21 @@ async def async_multicall_view(
     block_identifier: BlockIdentifier = "latest",
     multicall_address: str = MULTICALL3_ADDRESS,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
 ) -> list[CallResult]:
-    """Async ``multicall_view``. Chunks are sent one after another."""
+    """Async ``multicall_view``; chunks run concurrently.
+
+    At most ``max_concurrency`` chunk requests are in flight at once, to stay
+    under provider rate limits. Results are still returned in call order and
+    read at one block. If a chunk fails, chunks not yet started are skipped
+    and the error for the lowest-numbered failed chunk is raised.
+    """
+    if (
+        isinstance(max_concurrency, bool)
+        or not isinstance(max_concurrency, int)
+        or max_concurrency < 1
+    ):
+        raise ConfigError("max_concurrency must be a positive integer")
     if not calls:
         _check_batch_size(batch_size)
         return []
@@ -518,20 +533,41 @@ async def async_multicall_view(
         except Exception as exc:
             raise RPCConnectionError(f"Failed to resolve block: {type(exc).__name__}") from exc
 
+    pinned = block_identifier
+    slots = asyncio.Semaphore(max_concurrency)
+    failed = False
+
+    async def run_chunk(chunk: _Encoded) -> list[tuple[bool, bytes]] | Exception | None:
+        nonlocal failed
+        async with slots:
+            if failed:
+                return None  # skipped: an earlier-finishing chunk already failed
+            try:
+                result: list[tuple[bool, bytes]] = await multicall.functions.aggregate3(chunk).call(
+                    block_identifier=pinned
+                )
+                return result
+            except Exception as exc:
+                failed = True
+                return exc
+
+    # Each task returns its exception instead of raising, so no task is left
+    # running unobserved and the reported failure doesn't depend on timing.
+    outcomes = await asyncio.gather(*(run_chunk(c) for c in chunks))
     raw: list[tuple[bool, bytes]] = []
-    for n, chunk in enumerate(chunks, 1):
-        try:
-            raw += await multicall.functions.aggregate3(chunk).call(
-                block_identifier=block_identifier
-            )
-        except Exception as exc:
-            raise _chunk_error(n, len(chunks), exc) from exc
+    for n, outcome in enumerate(outcomes, 1):
+        if isinstance(outcome, Exception):
+            raise _chunk_error(n, len(chunks), outcome) from outcome
+    for outcome in outcomes:
+        assert isinstance(outcome, list)  # no failures means nothing was skipped
+        raw += outcome
     return _decode_multicall(raw, output_types, calls)
 
 
 __all__ = [
     "CallResult",
     "DEFAULT_BATCH_SIZE",
+    "DEFAULT_MAX_CONCURRENCY",
     "ChainSummary",
     "ConfigError",
     "ContractCallError",

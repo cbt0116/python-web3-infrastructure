@@ -4,7 +4,7 @@ elsewhere); these tests cover their own I/O paths end to end."""
 import asyncio
 
 import pytest
-from conftest import CONTRACT_ADDRESS, TOKEN_ABI
+from conftest import AGGREGATE3_TRACKER, CONTRACT_ADDRESS, REQUEST_LOG, TOKEN_ABI
 from web3 import AsyncHTTPProvider
 
 from web3_utils import (
@@ -166,3 +166,68 @@ def test_multicall_empty_and_bad_batch_size(rpc_url):
 
     with pytest.raises(ConfigError, match="batch_size"):
         run(go, rpc_url)
+
+
+# --- concurrent chunks ------------------------------------------------------
+
+
+def _multicall(rpc_url, calls_spec, **kwargs):
+    async def go(w3):
+        token = await async_load_contract(w3, CONTRACT_ADDRESS, TOKEN_ABI)
+        calls = [(token, name, args) for name, args in calls_spec]
+        return await async_multicall_view(w3, calls, **kwargs)
+
+    return run(go, rpc_url)
+
+
+def test_chunks_run_concurrently(rpc_url):
+    AGGREGATE3_TRACKER.delay = 0.2
+    results = _multicall(rpc_url, [("name", ())] * 4, batch_size=1, max_concurrency=4)
+    assert [r.value for r in results] == ["Token"] * 4
+    assert AGGREGATE3_TRACKER.max_in_flight == 4
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_concurrency_is_limited(rpc_url, limit):
+    AGGREGATE3_TRACKER.delay = 0.1
+    _multicall(rpc_url, [("name", ())] * 5, batch_size=1, max_concurrency=limit)
+    assert AGGREGATE3_TRACKER.max_in_flight == limit
+
+
+def test_concurrent_results_keep_call_order(rpc_url):
+    AGGREGATE3_TRACKER.delay = 0.05
+    spec = [("name", ()), ("balanceOf", (HOLDER,)), ("info", ()), ("boom", ())] * 3
+    results = _multicall(rpc_url, spec, batch_size=1, max_concurrency=6)
+    expected = [CallResult(True, "Token"), CallResult(True, 42), CallResult(True, (18, "TKN"))]
+    expected.append(CallResult(False, error="boom() reverted: nope"))
+    assert results == expected * 3
+
+
+def test_concurrent_chunks_share_pinned_block(rpc_url):
+    _multicall(rpc_url, [("name", ())] * 4, batch_size=1)
+    blocks = {
+        p[1]
+        for m, p in REQUEST_LOG
+        if m == "eth_call" and p[0]["to"].lower() != CONTRACT_ADDRESS.lower()
+    }
+    assert blocks == {"0x10"}
+
+
+def test_strict_failure_skips_unstarted_chunks(rpc_url):
+    spec = [("boom", ())] + [("name", ())] * 5
+    with pytest.raises(ContractCallError, match="chunk 1/6 reverted"):
+        _multicall(rpc_url, spec, batch_size=1, max_concurrency=1, allow_failure=False)
+    aggregate_calls = [m for m, p in REQUEST_LOG if m == "eth_call"]
+    assert len(aggregate_calls) == 1
+
+
+def test_reports_lowest_failing_chunk(rpc_url):
+    spec = [("name", ()), ("boom", ()), ("boom", ())]
+    with pytest.raises(ContractCallError, match="chunk 2/3 reverted"):
+        _multicall(rpc_url, spec, batch_size=1, max_concurrency=3, allow_failure=False)
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1.5, True])
+def test_rejects_invalid_max_concurrency(rpc_url, limit):
+    with pytest.raises(ConfigError, match="max_concurrency"):
+        _multicall(rpc_url, [("name", ())], max_concurrency=limit)

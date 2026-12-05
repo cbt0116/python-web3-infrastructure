@@ -2,7 +2,8 @@
 
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 import pytest
 from eth_abi.abi import decode, encode
@@ -92,6 +93,32 @@ RESPONSES = {
 REQUEST_LOG = []  # (method, params) of every request, reset per test
 
 
+class _Aggregate3Tracker:
+    """Counts concurrent aggregate3 requests; tests can slow them down."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.delay = 0.0
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    def __enter__(self):
+        with self.lock:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        time.sleep(self.delay)
+
+    def __exit__(self, *exc):
+        with self.lock:
+            self.in_flight -= 1
+
+
+AGGREGATE3_TRACKER = _Aggregate3Tracker()
+
+
 class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -104,7 +131,8 @@ class _Handler(BaseHTTPRequestHandler):
             tx = req["params"][0]
             data = tx.get("data") or tx.get("input")
             if tx["to"].lower() == MULTICALL_ADDRESS.lower() and data[2:10] == AGGREGATE3:
-                result = _aggregate3(data)
+                with AGGREGATE3_TRACKER:
+                    result = _aggregate3(data)
             else:
                 ok, ret = _single_call(tx["to"], data)
                 result = ret if ok else None
@@ -144,7 +172,8 @@ class _Handler(BaseHTTPRequestHandler):
 @pytest.fixture
 def rpc_url():
     REQUEST_LOG.clear()
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    AGGREGATE3_TRACKER.reset()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_port}"
