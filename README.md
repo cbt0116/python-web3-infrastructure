@@ -8,13 +8,16 @@ This is a portfolio prototype focused on reusable Web3 setup helpers using `web3
 
 ## Features
 
-The current implementation in `web3_utils.py` provides three functions:
+`web3_utils.py` provides:
 
 | Function | Purpose |
 |---|---|
 | `make_web3(rpc_url=None, *, timeout=15.0)` | Creates a Web3 HTTP client from an explicit URL or the `RPC_URL` environment variable, validates the URL scheme, and verifies the endpoint answers |
 | `normalize_address(address)` | Validates an EVM address (rejecting mixed-case input with a bad EIP-55 checksum) and returns its checksum format |
 | `chain_summary(w3)` | Returns the connected chain ID, current block number, and client version |
+| `validate_abi(abi)` | Checks a contract ABI (list or JSON string): entry kinds, names, and every input/output type, including tuple components |
+| `load_contract(w3, address, abi)` | Validates address and ABI, confirms contract code is deployed, returns a web3 contract |
+| `call_view(contract, function, *args, block_identifier="latest")` | Calls a `view`/`pure` function only, checking argument count and wrapping reverts |
 
 ### Errors
 
@@ -25,6 +28,8 @@ All errors subclass `Web3UtilsError`, and also the matching built-in type, so ex
 | `ConfigError` | `ValueError` | RPC URL missing, not http(s), or timeout not positive |
 | `RPCConnectionError` | `ConnectionError` | The endpoint is unreachable or an RPC call fails (original error chained as `__cause__`) |
 | `InvalidAddressError` | `ValueError` | Address is not a string, malformed, or has a bad checksum |
+| `InvalidABIError` | `ValueError` | ABI is not valid JSON, has unknown entry kinds, missing names, or invalid types |
+| `ContractCallError` | — | No code at the address, function missing or not read-only, wrong arguments, or the call reverted |
 
 Error messages never include the full RPC URL, since provider URLs often embed API keys.
 
@@ -113,6 +118,25 @@ print(wallet)
 
 The zero address above is used only as a formatting example; it is not a valid user wallet for transactions.
 
+Read from a contract:
+
+```python
+from web3_utils import call_view, load_contract, make_web3
+
+ERC20_ABI = [
+    {"type": "function", "name": "symbol", "stateMutability": "view",
+     "inputs": [], "outputs": [{"name": "", "type": "string"}]},
+    {"type": "function", "name": "balanceOf", "stateMutability": "view",
+     "inputs": [{"name": "owner", "type": "address"}],
+     "outputs": [{"name": "", "type": "uint256"}]},
+]
+
+w3 = make_web3()
+token = load_contract(w3, "0xTokenAddress...", ERC20_ABI)
+print(call_view(token, "symbol"))
+print(call_view(token, "balanceOf", "0xHolderAddress..."))
+```
+
 ### Command-line example
 
 [`examples/chain_info.py`](examples/chain_info.py) wraps all three helpers in a small CLI:
@@ -140,7 +164,11 @@ address:      0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
 
 **Errors are specific but backward compatible.** Every error derives from `Web3UtilsError` and also from the built-in it replaces (`ValueError` or `ConnectionError`), so callers can catch narrowly or keep existing handlers.
 
-**Tests need no network.** A real HTTP JSON-RPC server runs in-process during tests, so the actual `HTTPProvider` code path is exercised rather than a mock, and CI is fast and deterministic. CI runs the suite on Python 3.11–3.13 against both web3.py 6 and 7, plus `ruff` linting/formatting and `mypy --strict`.
+**Contract calls are read-only by construction.** `call_view` refuses any function whose ABI entry is not `view` or `pure` (or the legacy `constant: true`), so a misused helper can never build a state-changing call. `load_contract` checks `eth_getCode` first, since calling an address with no code silently returns empty data instead of failing.
+
+**ABI types are validated, not just parsed.** eth-abi's type parser accepts syntactically valid but impossible types such as `uint7`; `validate_abi` also runs its semantic validation and recurses into tuple components.
+
+**Tests need no network.** A real HTTP JSON-RPC server runs in-process during tests (including a fake token contract that answers `eth_getCode` and `eth_call`, and reverts on demand), so the actual `HTTPProvider` code path is exercised rather than a mock, and CI is fast and deterministic. CI runs the suite on Python 3.11–3.13 against both web3.py 6 and 7, plus `ruff` linting/formatting and `mypy --strict`.
 
 ## Tests
 
@@ -150,19 +178,19 @@ ruff check . && ruff format --check .
 mypy
 ```
 
-The suite needs no network access: `tests/conftest.py` starts a tiny in-process JSON-RPC server, plus one that drops connections to simulate an unreachable node. Tests cover the example CLI, successful and failed connections, configuration errors, secret-free error messages, address validation (including EIP-55 checksum edge cases and non-string input), and `chain_summary` success and failure.
+The suite needs no network access: `tests/conftest.py` starts a tiny in-process JSON-RPC server, plus one that drops connections to simulate an unreachable node. Tests cover ABI validation, contract loading, read-only calls and reverts, the example CLI, successful and failed connections, configuration errors, secret-free error messages, address validation (including EIP-55 checksum edge cases and non-string input), and `chain_summary` success and failure.
 
 ## Current scope and limitations
 
 - The module provides connection, address-formatting, and network-summary helpers.
-- It does not currently implement contract-call wrappers, transaction signing, or transaction submission.
+- Contract helpers are read-only; it does not implement transaction signing or submission.
 - The connection check requires a reachable RPC endpoint.
 - No private keys or seed phrases are required by the current implementation.
 - The project is a prototype, not a production financial service or audited infrastructure library.
 
 ## Potential improvements
 
-- Add optional read-only contract-call helpers with ABI validation
+- Batch multiple read-only calls (Multicall3)
 
 ## Security
 

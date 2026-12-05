@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import os
-from typing import TypedDict
+from collections.abc import Sequence
+from typing import Any, TypedDict
 from urllib.parse import urlparse
 
+from eth_abi.grammar import parse as parse_abi_type
+from eth_typing import ChecksumAddress
 from web3 import Web3
+from web3.contract import Contract
+from web3.exceptions import ContractLogicError
+from web3.types import BlockIdentifier
 
 DEFAULT_TIMEOUT = 15.0
 
@@ -25,6 +32,14 @@ class RPCConnectionError(Web3UtilsError, ConnectionError):
 
 class InvalidAddressError(Web3UtilsError, ValueError):
     """The value is not a valid EVM address."""
+
+
+class InvalidABIError(Web3UtilsError, ValueError):
+    """The contract ABI is malformed."""
+
+
+class ContractCallError(Web3UtilsError):
+    """A read-only contract call was refused, misused, or reverted."""
 
 
 class ChainSummary(TypedDict):
@@ -61,7 +76,7 @@ def make_web3(rpc_url: str | None = None, *, timeout: float = DEFAULT_TIMEOUT) -
     return w3
 
 
-def normalize_address(address: str) -> str:
+def normalize_address(address: str) -> ChecksumAddress:
     """Validate an EVM address and return it in EIP-55 checksum form.
 
     Leading/trailing whitespace is ignored. Mixed-case input must carry a
@@ -97,13 +112,126 @@ def chain_summary(w3: Web3) -> ChainSummary:
         raise RPCConnectionError(f"Failed to fetch chain summary: {type(exc).__name__}") from exc
 
 
+_ABI_ENTRY_TYPES = {"function", "constructor", "event", "fallback", "receive", "error"}
+_READ_ONLY = {"view", "pure"}
+
+
+def _validate_abi_params(params: Any, where: str) -> None:
+    if not isinstance(params, list):
+        raise InvalidABIError(f"{where} must be a list")
+    for i, param in enumerate(params):
+        if not isinstance(param, dict) or not isinstance(param.get("type"), str):
+            raise InvalidABIError(f"{where}[{i}] must be an object with a string 'type'")
+        abi_type = param["type"]
+        if abi_type.startswith("tuple"):
+            # e.g. "tuple" or "tuple[2]": element types live in "components".
+            _validate_abi_params(param.get("components"), f"{where}[{i}].components")
+            abi_type = "uint256" + abi_type[len("tuple") :]  # check the array suffix only
+        try:
+            parse_abi_type(abi_type).validate()  # parse() alone accepts e.g. uint7
+        except Exception as exc:
+            raise InvalidABIError(f"{where}[{i}] has invalid type {param['type']!r}") from exc
+
+
+def validate_abi(abi: str | Sequence[Any]) -> list[dict[str, Any]]:
+    """Check that ``abi`` (a list or JSON string) is a well-formed contract ABI.
+
+    Verifies entry types, function names, and every input/output type
+    (including tuple components). Returns the ABI as a list.
+    """
+    if isinstance(abi, str):
+        try:
+            abi = json.loads(abi)
+        except json.JSONDecodeError as exc:
+            raise InvalidABIError("ABI is not valid JSON") from exc
+    if not isinstance(abi, list) or not abi:
+        raise InvalidABIError("ABI must be a non-empty list")
+    for i, entry in enumerate(abi):
+        if not isinstance(entry, dict):
+            raise InvalidABIError(f"ABI entry {i} must be an object")
+        kind = entry.get("type", "function")  # "type" defaults to function per the spec
+        if kind not in _ABI_ENTRY_TYPES:
+            raise InvalidABIError(f"ABI entry {i} has unknown type {kind!r}")
+        if kind in ("function", "event", "error") and not (
+            isinstance(entry.get("name"), str) and entry["name"].isidentifier()
+        ):
+            raise InvalidABIError(f"ABI entry {i} ({kind}) needs a valid 'name'")
+        for key in ("inputs", "outputs"):
+            if key in entry:
+                _validate_abi_params(entry[key], f"ABI entry {i} {key}")
+    return list(abi)
+
+
+def load_contract(w3: Web3, address: str, abi: str | Sequence[Any]) -> Contract:
+    """Validate the address and ABI and return a contract bound to ``w3``.
+
+    Raises InvalidAddressError, InvalidABIError, or ContractCallError if no
+    contract code is deployed at the address.
+    """
+    checksummed = normalize_address(address)
+    abi_list = validate_abi(abi)
+    try:
+        code = w3.eth.get_code(checksummed)
+    except Exception as exc:
+        raise RPCConnectionError(f"Failed to fetch code: {type(exc).__name__}") from exc
+    if not code:
+        raise ContractCallError(f"No contract code at {checksummed}")
+    return w3.eth.contract(address=checksummed, abi=abi_list)
+
+
+def _is_read_only(entry: dict[str, Any]) -> bool:
+    mutability = entry.get("stateMutability")
+    if mutability is not None:
+        return mutability in _READ_ONLY
+    return bool(entry.get("constant"))  # pre-0.4.16 ABIs
+
+
+def call_view(
+    contract: Contract, function: str, *args: Any, block_identifier: BlockIdentifier = "latest"
+) -> Any:
+    """Call a ``view``/``pure`` function and return its decoded result.
+
+    Refuses functions that could change state, checks the argument count,
+    and raises ContractCallError on revert or bad arguments, and
+    RPCConnectionError if the node cannot be reached.
+    """
+    abi: list[dict[str, Any]] = [dict(e) for e in contract.abi]
+    entries = [
+        e for e in abi if e.get("type", "function") == "function" and e.get("name") == function
+    ]
+    if not entries:
+        raise ContractCallError(f"Function {function!r} is not in the ABI")
+    if not all(_is_read_only(e) for e in entries):
+        raise ContractCallError(f"Function {function!r} is not view/pure; refusing to call it")
+    if not any(len(e.get("inputs", [])) == len(args) for e in entries):
+        expected = sorted({len(e.get("inputs", [])) for e in entries})
+        raise ContractCallError(
+            f"{function}() takes {' or '.join(map(str, expected))} argument(s), got {len(args)}"
+        )
+    try:
+        fn = contract.functions[function](*args)
+    except Exception as exc:  # web3 rejects argument types here
+        raise ContractCallError(f"Invalid arguments for {function}(): {exc}") from exc
+    try:
+        return fn.call(block_identifier=block_identifier)
+    except ContractLogicError as exc:
+        raise ContractCallError(f"{function}() reverted: {exc}") from exc
+    except Exception as exc:
+        raise RPCConnectionError(f"{function}() call failed: {type(exc).__name__}") from exc
+
+
 __all__ = [
     "ChainSummary",
     "ConfigError",
+    "ContractCallError",
+    "InvalidABIError",
     "InvalidAddressError",
     "RPCConnectionError",
     "Web3UtilsError",
+    "call_view",
     "chain_summary",
+    "load_contract",
     "make_web3",
     "normalize_address",
+    "validate_abi",
 ]
